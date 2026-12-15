@@ -380,3 +380,47 @@ async fn detached_commit_reports_manifest_publication() {
         ManifestPublication::Published(committed.version_id())
     );
 }
+
+#[tokio::test]
+async fn decision_loop_with_max_retries_one_respects_two_attempt_budget() {
+    use crate::commit::{CommitDecision, PreparedCommit};
+
+    let table = test_commit_table(2, 1).await;
+    let decide_calls = Arc::new(AtomicU32::new(0));
+    let handler = Arc::new(super::ConflictHandler {
+        conflicts: 1,
+        ..Default::default()
+    });
+
+    let err = Box::pin(
+        CommitBuilder::new(Arc::new(table))
+            .with_commit_handler(handler.clone())
+            .with_max_retries(1)
+            .execute_with_decision(|current| {
+                let call = decide_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if call == 1 {
+                        // Land a concurrent commit so attempt 1 fails with a verified
+                        // foreign conflict (ConcurrentVersion) and triggers a re-decision.
+                        let concurrent =
+                            append_transaction(&current, "racer-budget.lance", &[9]).await;
+                        CommitBuilder::new(Arc::new(current.clone()))
+                            .execute(concurrent)
+                            .await
+                            .unwrap();
+                        let tx = append_transaction(&current, "dec-1.lance", &[1]).await;
+                        return Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(tx)));
+                    }
+                    let tx = append_transaction(&current, "dec-2.lance", &[2]).await;
+                    Ok(CommitDecision::Rebaseable(PreparedCommit::new(tx)))
+                }
+            }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::CommitConflict { .. }), "{err}");
+    assert_eq!(decide_calls.load(Ordering::SeqCst), 2);
+    // Attempt 1 failed at expected_latest_version check before calling the handler;
+    // attempt 2 received remaining_retries = 0 (1 attempt), so total attempts == 2.
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+}

@@ -138,8 +138,21 @@ impl Default for SlotBackoff {
 }
 
 impl SlotBackoff {
+    /// Set the slot duration in milliseconds, clamped to at least 1 ms so
+    /// sub-millisecond estimates never collapse all slots to zero.
     pub fn with_unit(self, unit: u32) -> Self {
-        Self { unit, ..self }
+        Self {
+            unit: unit.max(1),
+            ..self
+        }
+    }
+
+    /// Set the slot duration from an observed first-attempt latency, adding a
+    /// 10% buffer and clamping to at least 1 ms so fast conflicts keep
+    /// randomized spacing.
+    pub fn with_elapsed(self, elapsed: Duration) -> Self {
+        let unit = (elapsed.as_millis() * 11 / 10).clamp(1, u32::MAX as u128) as u32;
+        self.with_unit(unit)
     }
 
     pub fn attempt(&self) -> u32 {
@@ -287,5 +300,27 @@ mod tests {
         };
         let _ = backoff.next_backoff();
         assert_eq!(backoff.attempt(), u32::MAX);
+    }
+
+    #[test]
+    fn test_slot_backoff_clamps_zero_and_sub_ms_elapsed_to_distinct_slots() {
+        for mut backoff in [
+            SlotBackoff::default().with_unit(0),
+            SlotBackoff::default().with_elapsed(Duration::from_micros(200)),
+        ] {
+            backoff.rng = rand::rngs::SmallRng::seed_from_u64(0);
+            let mut saw_non_zero = false;
+            for _ in 0..16 {
+                let d = backoff.next_backoff();
+                assert_eq!(d.subsec_nanos() % 1_000_000, 0, "{d:?}");
+                if d > Duration::ZERO {
+                    saw_non_zero = true;
+                }
+            }
+            assert!(
+                saw_non_zero,
+                "expected non-zero slot spacing for fast conflicts"
+            );
+        }
     }
 }

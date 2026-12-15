@@ -48,7 +48,7 @@ use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_tran
 use crate::test_util::{test_commit_table, write_file};
 use crate::{CommitBuilder, CommitIndexHook, Table};
 
-async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
+pub(super) async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
     let a = Int32Array::from_iter_values(values.iter().copied());
     let b = Int32Array::from(vec![Some(0); values.len()]);
     let batch = RecordBatch::try_new(
@@ -748,7 +748,7 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
     let initial = Arc::new(test_commit_table(2, 1).await);
     let staged = append_transaction(&initial, "staged.lance", &[2]).await;
     let handler = Arc::new(ConflictHandler {
-        conflicts: 2,
+        conflicts: 3,
         ..Default::default()
     });
     let builder = CommitBuilder::new(initial.clone())
@@ -790,9 +790,9 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             "{error}"
         );
         assert!(error.to_string().contains("after 2 retries"), "{error}");
-        assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
         if let Some(logs) = logs {
-            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert_eq!(logs.len(), 3, "{logs:?}");
             assert_conflict_log(
                 &logs[0],
                 log::Level::Debug,
@@ -800,8 +800,13 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             );
             assert_conflict_log(
                 &logs[1],
+                log::Level::Debug,
+                "Manifest commit conflict retry attempts=2 versions_advanced=0 elapsed_ms=",
+            );
+            assert_conflict_log(
+                &logs[2],
                 log::Level::Info,
-                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=3 versions_advanced=0 elapsed_ms=",
             );
         }
     }
@@ -937,8 +942,12 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     let object_store = &committed.state.object_store;
     assert!(object_store.exists(&transaction_file).await.unwrap());
 
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
     let error = CommitBuilder::new(Arc::new(committed.clone()))
-        .with_commit_handler(Arc::new(ConflictHandler::default()))
+        .with_commit_handler(handler)
         .with_max_retries(1)
         .execute(staged)
         .await
@@ -983,7 +992,10 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
 
     // The resubmission writes its transaction file, then conclusively loses
     // publication at a different version and cleans up its own file.
-    let handler = Arc::new(ConflictHandler::default());
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
     let destination = if is_detached { &initial } else { &committed };
     let error = CommitBuilder::new(Arc::new(destination.clone()))
         .with_detached(is_detached)
@@ -994,7 +1006,7 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         .unwrap_err();
     assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
     assert!(error.to_string().contains("after 1 retries"), "{error}");
-    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(
         initial.latest_version_id().await.unwrap(),
         if is_detached {
@@ -1931,4 +1943,95 @@ async fn test_commit_builder_rejects_staged_version_in_batch_and_create() {
         .unwrap_err();
     assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
     assert!(err.to_string().contains("staged"), "{err}");
+}
+
+#[rstest::rstest]
+#[case::attached(false)]
+#[case::detached(true)]
+#[tokio::test]
+async fn commit_with_max_retries_one_retries_once(#[case] is_detached: bool) {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "retry-once.lance", &[2]).await;
+
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 1,
+        ..Default::default()
+    });
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(is_detached)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged.clone())
+        .await
+        .expect("with_max_retries(1) must allow 1 retry after 1 conflicting initial attempt");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(committed.count_rows().await.unwrap(), 3);
+
+    let exhausted_handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    let error = CommitBuilder::new(Arc::new(committed))
+        .with_detached(is_detached)
+        .with_commit_handler(exhausted_handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+    assert_eq!(exhausted_handler.attempts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn detached_commit_with_zero_retries_runs_initial_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "detached-zero.lance", &[2]).await;
+
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_max_retries(0)
+        .execute(staged.clone())
+        .await
+        .expect("detached commit with 0 retries must still execute the initial attempt");
+    assert!(lance_table::format::is_detached_version(
+        committed.version_id()
+    ));
+
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 1,
+        ..Default::default()
+    });
+    let err = CommitBuilder::new(Arc::new(initial))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(0)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CommitConflict { .. }), "{err}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn attached_commit_sub_ms_conflict_keeps_non_zero_backoff() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "fast-conflict.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 8,
+        ..Default::default()
+    });
+    let wall_start = std::time::Instant::now();
+    let committed = CommitBuilder::new(Arc::new(initial))
+        .with_commit_handler(handler.clone())
+        .with_max_retries(9)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 9);
+    assert_eq!(committed.count_rows().await.unwrap(), 3);
+    assert!(
+        wall_start.elapsed() >= Duration::from_millis(5),
+        "fast publication conflicts must still sleep across randomized backoff slots (elapsed={:?})",
+        wall_start.elapsed()
+    );
 }

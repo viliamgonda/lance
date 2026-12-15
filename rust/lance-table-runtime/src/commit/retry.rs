@@ -188,7 +188,7 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                     // We pass the first attempt's time to the backoff so it's used
                     // as the unit for backoff time slots.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff = backoff.with_unit((start.elapsed().as_millis() * 11 / 10) as u32);
+                    backoff = backoff.with_elapsed(start.elapsed());
                 }
 
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
@@ -213,6 +213,8 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
 
     #[rstest::rstest]
@@ -227,5 +229,60 @@ mod tests {
     #[case::nan(Some("NaN"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     fn test_parse_commit_retry_timeout(#[case] raw: Option<&str>, #[case] expected: Duration) {
         assert_eq!(parse_commit_retry_timeout(raw), expected);
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_retry_sub_ms_conflict_keeps_non_zero_backoff() {
+        #[derive(Clone)]
+        struct FastConflictExecutor {
+            attempts: Arc<AtomicU32>,
+            conflicts: u32,
+        }
+
+        impl RetryExecutor<crate::Table> for FastConflictExecutor {
+            type Data = ();
+            type Result = u32;
+
+            async fn execute_impl(&self) -> Result<Self::Data> {
+                Ok(())
+            }
+
+            async fn commit(&self, _dataset: Arc<crate::Table>, _data: Self::Data) -> Result<u32> {
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < self.conflicts {
+                    Err(Error::retryable_commit_conflict_source(
+                        1,
+                        "fast conflict".to_string().into(),
+                    ))
+                } else {
+                    Ok(attempt + 1)
+                }
+            }
+
+            fn update_dataset(&mut self, _dataset: Arc<crate::Table>) {}
+        }
+
+        let table = crate::test_util::test_commit_table(1, 1).await;
+        let executor = FastConflictExecutor {
+            attempts: Arc::new(AtomicU32::new(0)),
+            conflicts: 8,
+        };
+        let wall_start = Instant::now();
+        let total_attempts = execute_with_retry(
+            executor,
+            Arc::new(table),
+            RetryConfig {
+                max_retries: 9,
+                retry_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(total_attempts, 9);
+        assert!(
+            wall_start.elapsed() >= Duration::from_millis(5),
+            "sub-millisecond conflicts must still sleep across randomized backoff slots (elapsed={:?})",
+            wall_start.elapsed()
+        );
     }
 }

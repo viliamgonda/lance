@@ -1470,7 +1470,7 @@ where
         match decide(current.clone()).await? {
             CommitDecision::NoOp => return Ok(current),
             CommitDecision::Rebaseable(prepared) => {
-                let remaining_retries = (attempt > 1).then(|| budget - attempt + 1);
+                let remaining_retries = (attempt > 1).then(|| budget - attempt);
                 return commit_one(current, prepared, remaining_retries, None).await;
             }
             CommitDecision::PinnedToReadVersion(prepared) => {
